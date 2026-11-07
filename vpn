@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""vpn - a friendly terminal front-end for the AWS VPN Client 6.x native CLI.
+
+Mimics the UX of https://github.com/jlars22/aws-vpn-cli, but instead of
+driving OpenVPN directly it delegates everything to `aws-vpn-client`, the CLI
+that ships with AWS VPN Client 6.x. The client's privileged daemon owns the
+tunnels, so no sudo, SAML server, or DNS scripts are needed here.
+
+Standard library only. Python 3.8+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "aws-vpn-cli-wrapper"
+CACHE_FILE = CONFIG_DIR / "profiles.json"
+CLIENT_LOG_DIR = Path.home() / ".config" / "AWSVPNClient" / "logs"
+
+CANDIDATE_BINS = [
+    "/usr/local/bin/aws-vpn-client",
+    "/Applications/AWS VPN Client/AWS VPN Client.app/Contents/MacOS/aws-vpn-client",
+    "/opt/awsvpnclient/aws-vpn-client",
+    "/usr/bin/aws-vpn-client",
+]
+
+CONNECT_TIMEOUT = int(os.environ.get("VPN_CONNECT_TIMEOUT", "120"))
+DISCONNECT_TIMEOUT = 15
+
+# ---------------------------------------------------------------- output ---
+
+_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _c(code: str) -> str:
+    return f"\033[{code}m" if _COLOR else ""
+
+
+BOLD, DIM, RED, GREEN, YELLOW, BLUE, CYAN, RESET = (
+    _c("1"), _c("2"), _c("0;31"), _c("0;32"), _c("0;33"), _c("0;34"), _c("0;36"), _c("0"),
+)
+
+
+def info(msg: str) -> None:
+    print(f"{CYAN}>{RESET} {msg}")
+
+
+def step(msg: str) -> None:
+    print(f"{BLUE}==>{RESET}{BOLD} {msg}{RESET}")
+
+
+def success(msg: str) -> None:
+    print(f"{GREEN}✓{RESET} {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"{YELLOW}!{RESET} {msg}")
+
+
+def err(msg: str) -> None:
+    print(f"{RED}✗{RESET} {msg}", file=sys.stderr)
+
+
+class VpnError(Exception):
+    """An error reported by aws-vpn-client (or by us) that should end the command."""
+
+
+# ---------------------------------------------------------------- client ---
+
+
+def find_client() -> str:
+    override = os.environ.get("AWS_VPN_CLIENT")
+    if override:
+        return override
+    found = shutil.which("aws-vpn-client")
+    if found:
+        return found
+    for path in CANDIDATE_BINS:
+        if os.access(path, os.X_OK):
+            return path
+    raise VpnError(
+        "aws-vpn-client not found. Install AWS VPN Client 6.x from "
+        f"{CYAN}https://aws.amazon.com/vpn/client-vpn-download/{RESET}"
+    )
+
+
+def run_client(*args: str, parse: bool = True, check: bool = True):
+    """Run `aws-vpn-client <args>`.
+
+    Returns parsed JSON (or None for empty output) when parse=True, else raw
+    stdout. Errors come back as {"status": "Error", "message": ...} on stderr
+    with a non-zero exit code; those are raised as VpnError when check=True.
+    """
+    cmd = [find_client(), *args]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        raise VpnError(f"Could not run aws-vpn-client: {exc}") from exc
+
+    if proc.returncode != 0:
+        message = _error_message(proc.stderr) or _error_message(proc.stdout) or (
+            proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        )
+        if check:
+            raise VpnError(message)
+        return {"status": "Error", "message": message}
+
+    if not parse:
+        return proc.stdout
+    out = proc.stdout.strip()
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return out
+
+
+def _error_message(text: str) -> str | None:
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict):
+        return data.get("message") or data.get("status")
+    return None
+
+
+# -------------------------------------------------------------- profiles ---
+
+
+def slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+class Profile:
+    def __init__(self, name: str, slug: str, region: str = "", auth_type: str = "",
+                 owner: str = "", endpoint: str = ""):
+        self.name = name
+        self.slug = slug
+        self.region = region
+        self.auth_type = auth_type
+        self.owner = owner
+        self.endpoint = endpoint
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} {DIM}({self.region}){RESET}" if self.region else self.name
+
+
+def _region_from_config(config: str) -> tuple[str, str]:
+    """Pull (endpoint_id, region) out of the `remote` line of an ovpn config."""
+    m = re.search(r"^remote\s+(\S+)", config, re.MULTILINE)
+    if not m:
+        return "", ""
+    host = m.group(1)
+    endpoint = (re.search(r"(cvpn-endpoint-[0-9a-f]+)", host) or [None, ""])[1]
+    region = (re.search(r"clientvpn\.([a-z0-9-]+)\.amazonaws\.com", host) or [None, ""])[1]
+    return endpoint, region
+
+
+def _load_cache() -> dict:
+    try:
+        return json.loads(CACHE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cache(profiles: list[Profile]) -> None:
+    data = {
+        p.slug: {
+            "name": p.name,
+            "region": p.region,
+            "endpoint_id": p.endpoint,
+            "auth_type": p.auth_type,
+            "owner": p.owner,
+            "imported_at": getattr(p, "imported_at", ""),
+        }
+        for p in profiles
+    }
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CACHE_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    except OSError:
+        pass  # the cache only speeds things up (and feeds shell completion)
+
+
+def load_profiles() -> list[Profile]:
+    raw = run_client("list-profiles") or []
+    cache = _load_cache()
+    cached_by_name = {v.get("name"): v for v in cache.values()}
+
+    profiles: list[Profile] = []
+    used: set[str] = set()
+    for entry in raw:
+        name = entry.get("profile-name", "")
+        base = slugify(name) or "profile"
+        slug, n = base, 2
+        while slug in used:
+            slug, n = f"{base}-{n}", n + 1
+        used.add(slug)
+
+        imported_at = entry.get("imported-at", "")
+        cached = cached_by_name.get(name)
+        if cached and cached.get("imported_at") == imported_at:
+            endpoint, region = cached.get("endpoint_id", ""), cached.get("region", "")
+        else:
+            config = run_client("get-config", "--profile-name", name, parse=False, check=False)
+            endpoint, region = _region_from_config(config if isinstance(config, str) else "")
+
+        p = Profile(name, slug, region, entry.get("auth-type", ""), entry.get("owned-by", ""), endpoint)
+        p.imported_at = imported_at
+        profiles.append(p)
+
+    _save_cache(profiles)
+    return profiles
+
+
+def resolve_profile(query: str, profiles: list[Profile]) -> Profile | None:
+    for p in profiles:  # exact slug or exact name first
+        if query == p.slug or query == p.name:
+            return p
+    q = query.lower()
+    for p in profiles:
+        if q == p.name.lower() or slugify(query) == p.slug:
+            return p
+    return None
+
+
+def active_connections() -> dict[str, dict]:
+    """Map of profile name -> list-connections entry, for anything not fully disconnected."""
+    conns = run_client("list-connections") or []
+    return {
+        c.get("profile-name", ""): c
+        for c in conns
+        if c.get("connection-status", "") not in ("NotConnected", "Disconnected")
+    }
+
+
+def connection_status(name: str, details: bool = False) -> dict:
+    args = ["get-connection-status", "--profile-name", name]
+    if details:
+        args.append("--show-details")
+    return run_client(*args) or {}
+
+
+def _elapsed(ts: str) -> str:
+    if not ts:
+        return ""
+    try:
+        started = datetime.fromisoformat(ts)
+    except ValueError:
+        return ""
+    secs = int((datetime.now(timezone.utc) - started).total_seconds())
+    if secs < 0:
+        return ""
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}-{h:02d}:{m:02d}:{s:02d}"
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def _human_bytes(n: int) -> str:
+    size = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{n} B"
+
+
+# -------------------------------------------------------------- pickers ---
+
+
+def pick(rows: list[tuple[str, str]], prompt: str) -> str | None:
+    """rows: (key, display). Returns chosen key or None."""
+    if not rows:
+        return None
+    if shutil.which("fzf") and sys.stdin.isatty():
+        lines = "\n".join(f"{key}\t{display}" for key, display in rows)
+        proc = subprocess.run(
+            ["fzf", "--ansi", "--height=~12", "--layout=reverse", f"--prompt={prompt} > ",
+             "--no-info", "--delimiter=\t", "--with-nth=2..",
+             "--color=pointer:cyan,prompt:blue,hl:cyan,hl+:cyan,fg+:white:bold"],
+            input=lines, capture_output=False, stdout=subprocess.PIPE, text=True,
+        )
+        choice = proc.stdout.strip()
+        return choice.split("\t", 1)[0] if choice else None
+
+    print(f"{BOLD}{prompt}:{RESET}")
+    for i, (_, display) in enumerate(rows, 1):
+        print(f"  {CYAN}{i:>2}{RESET}) {display}")
+    while True:
+        try:
+            answer = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not answer:
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(rows):
+            return rows[int(answer) - 1][0]
+        print("  Enter a number from the list (or press Enter to cancel)")
+
+
+def _confirm(question: str, default_yes: bool = True) -> bool:
+    suffix = "[Y/n]" if default_yes else "[y/N]"
+    try:
+        answer = input(f"{question} {suffix} ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return default_yes if not answer else answer.startswith("y")
+
+
+# -------------------------------------------------------------- commands ---
+
+
+def cmd_list(args) -> int:
+    profiles = load_profiles()
+    if args.names:  # machine-readable, used by shell completion
+        for p in profiles:
+            print(p.slug)
+        return 0
+    if not profiles:
+        warn(f"No profiles found. Add one with {CYAN}vpn import <file.ovpn>{RESET}")
+        return 1
+    active = active_connections()
+    width = max(len(p.slug) for p in profiles)
+    for p in profiles:
+        dot = f"{GREEN}●{RESET} " if p.name in active else "  "
+        print(f"  {dot}{CYAN}{p.slug:<{width}}{RESET}  {p.label}")
+    return 0
+
+
+def cmd_status(args) -> int:
+    active = active_connections()
+    if not active:
+        info("Not connected")
+        return 0
+    by_name = {p.name: p for p in load_profiles()}
+    for name, conn in active.items():
+        p = by_name.get(name)
+        label = p.label if p else name
+        state = conn.get("connection-status", "")
+        uptime = _elapsed(conn.get("last-updated-at", ""))
+        suffix = f" {DIM}  {uptime}{RESET}" if uptime else ""
+        if state == "Connected":
+            line = f"Connected to {BOLD}{label}{RESET}{suffix}"
+            if args.details:
+                d = connection_status(name, details=True).get("latest-connection-attempt", {}).get("details", {})
+                if d:
+                    line += (f" {DIM}  ↓ {_human_bytes(d.get('tunnel-bytes-in', 0))}"
+                             f"  ↑ {_human_bytes(d.get('tunnel-bytes-out', 0))}{RESET}")
+            success(line)
+        else:
+            warn(f"{state} {BOLD}{label}{RESET}{suffix}")
+    return 0
+
+
+def connect(p: Profile, auth_file: str | None = None) -> bool:
+    step(f"Connecting to {p.label}")
+    args = ["connect", "--profile-name", p.name]
+    if auth_file:
+        args += ["--auth-user-pass", auth_file]
+    if p.auth_type == "saml":
+        info("Your browser will open for SSO. Complete sign-in there.")
+
+    try:
+        result = run_client(*args) or {}
+    except VpnError as exc:
+        err(f"Could not connect to {BOLD}{p.name}{RESET}: {exc}")
+        _hint_for(str(exc))
+        return False
+
+    status = result.get("status", "") if isinstance(result, dict) else ""
+    if status == "Connected":
+        success(f"Connected to {BOLD}{p.label}{RESET}")
+        return True
+    if status == "WaitingForIdentity":
+        info(result.get("message") or "Waiting for authentication in browser...")
+
+    # Not connected yet: poll the daemon until it settles. A profile that sits
+    # in a terminal "not connected" state past a short grace period has failed.
+    start = time.monotonic()
+    last = status
+    while time.monotonic() - start < CONNECT_TIMEOUT:
+        time.sleep(1)
+        try:
+            state = connection_status(p.name).get("connection-status", "")
+        except VpnError:
+            continue
+        if state == "Connected":
+            success(f"Connected to {BOLD}{p.label}{RESET}")
+            return True
+        if state and state != last:
+            info(f"{state}...")
+        last = state
+        if state in ("NotConnected", "Disconnected", "Failed", "Error") and time.monotonic() - start > 10:
+            break
+    err(f"Connection to {BOLD}{p.name}{RESET} did not complete (last state: {last or 'unknown'})")
+    info(f"Check {CYAN}vpn logs{RESET} for details")
+    return False
+
+
+def _hint_for(message: str) -> None:
+    m = message.lower()
+    if "max" in m and "connection" in m:
+        info(f"Raise the limit with {CYAN}sudo vpn prefs max-connections <1-5>{RESET}")
+    elif "permission" in m or "admin" in m:
+        info("This action needs administrator privileges (try again with sudo)")
+
+
+def disconnect(p_name: str, label: str | None = None, uptime: str = "") -> bool:
+    label = label or p_name
+    step(f"Disconnecting from {p_name}")
+    try:
+        run_client("disconnect", "--profile-name", p_name)
+    except VpnError as exc:
+        if "not connected" in str(exc).lower():
+            info(f"{BOLD}{p_name}{RESET} is not connected")
+            return True
+        err(f"Could not disconnect {BOLD}{p_name}{RESET}: {exc}")
+        return False
+
+    deadline = time.monotonic() + DISCONNECT_TIMEOUT
+    while time.monotonic() < deadline:
+        if p_name not in active_connections():
+            break
+        time.sleep(0.5)
+    else:
+        warn(f"{BOLD}{p_name}{RESET} still reports as active")
+        return False
+    was = f" {DIM}(was connected {uptime}){RESET}" if uptime else ""
+    success(f"Disconnected from {BOLD}{label}{RESET}{was}")
+    return True
+
+
+def _connect_or_toggle(p: Profile, auth_file: str | None = None) -> int:
+    active = active_connections()
+    if p.name in active:
+        return 0 if disconnect(p.name, p.label, _elapsed(active[p.name].get("last-updated-at", ""))) else 1
+    return 0 if connect(p, auth_file) else 1
+
+
+def cmd_connect(args) -> int:
+    profiles = load_profiles()
+    p = resolve_profile(args.profile, profiles)
+    if not p:
+        err(f"Unknown profile '{BOLD}{args.profile}{RESET}'")
+        print()
+        info("Available profiles:")
+        cmd_list(argparse.Namespace(names=False))
+        return 1
+    if args.toggle:
+        return _connect_or_toggle(p, args.auth_user_pass)
+    if p.name in active_connections():
+        warn(f"Already connected to {BOLD}{p.name}{RESET}")
+        info(f"Run {CYAN}vpn disconnect {p.slug}{RESET} to disconnect")
+        return 1
+    return 0 if connect(p, args.auth_user_pass) else 1
+
+
+def cmd_select(args) -> int:
+    profiles = load_profiles()
+    if not profiles:
+        info("No profiles found.")
+        info(f"Add one with {CYAN}vpn import <file.ovpn>{RESET}")
+        return 0
+    active = active_connections()
+    width = max(len(p.slug) for p in profiles)
+    rows = []
+    for p in profiles:
+        mark = f"  {GREEN}● connected{RESET}" if p.name in active else ""
+        rows.append((p.slug, f"{p.slug:<{width}}  {p.label}{mark}"))
+    slug = pick(rows, "VPN")
+    if not slug:
+        info("Cancelled")
+        return 0
+    return _connect_or_toggle(next(p for p in profiles if p.slug == slug))
+
+
+def cmd_all(args) -> int:
+    profiles = load_profiles()
+    if not profiles:
+        warn(f"No profiles found. Add one with {CYAN}vpn import <file.ovpn>{RESET}")
+        return 1
+    try:
+        limit = int((run_client("list-preferences") or {}).get("max-connections", 0))
+    except (VpnError, ValueError, AttributeError):
+        limit = 0
+    active = active_connections()
+    connected = failures = 0
+    for p in profiles:
+        if p.name in active:
+            success(f"Already connected to {BOLD}{p.slug}{RESET}")
+            continue
+        if limit and len(active) + connected >= limit:
+            warn(f"Reached max-connections ({limit}); skipping the rest")
+            break
+        if connect(p):
+            connected += 1
+        else:
+            failures += 1
+    if connected == 0 and failures == 0:
+        info("All profiles already connected")
+    return 1 if failures else 0
+
+
+def cmd_disconnect(args) -> int:
+    active = active_connections()
+    if not active:
+        info("Not connected")
+        return 0
+    by_name = {p.name: p for p in load_profiles()}
+
+    def label(name):
+        return by_name[name].label if name in by_name else name
+
+    def uptime(name):
+        return _elapsed(active[name].get("last-updated-at", ""))
+
+    target = args.profile
+    if target == "all":
+        ok = all([disconnect(n, label(n), uptime(n)) for n in list(active)])
+        return 0 if ok else 1
+
+    if not target:
+        if len(active) == 1:
+            name = next(iter(active))
+        else:
+            rows = [(n, f"{by_name[n].slug if n in by_name else n}  {label(n)}") for n in active]
+            rows.append(("__all__", f"{BOLD}all{RESET}"))
+            name = pick(rows, "Disconnect")
+            if not name:
+                info("Cancelled")
+                return 0
+            if name == "__all__":
+                ok = all([disconnect(n, label(n), uptime(n)) for n in list(active)])
+                return 0 if ok else 1
+        return 0 if disconnect(name, label(name), uptime(name)) else 1
+
+    p = resolve_profile(target, list(by_name.values()))
+    name = p.name if p else target
+    if name not in active:
+        info(f"{BOLD}{target}{RESET} is not connected")
+        return 0
+    return 0 if disconnect(name, label(name), uptime(name)) else 1
+
+
+def cmd_import(args) -> int:
+    path = Path(args.config).expanduser()
+    name = args.name or path.stem
+    cli_args = ["import-profile", "--profile-name", name, "--config-path", str(path.resolve())]
+    if args.global_:
+        cli_args.append("--global")
+    step(f"Importing {path.name} as {BOLD}{name}{RESET}")
+    run_client(*cli_args)
+    success(f"Imported {BOLD}{name}{RESET} {DIM}->{RESET} {CYAN}{slugify(name)}{RESET}")
+    load_profiles()  # refresh the cache
+    return 0
+
+
+def cmd_delete(args) -> int:
+    profiles = load_profiles()
+    p = resolve_profile(args.profile, profiles)
+    if not p:
+        err(f"Unknown profile '{BOLD}{args.profile}{RESET}'")
+        return 1
+    if not args.yes and not _confirm(f"Delete profile {BOLD}{p.name}{RESET}?", default_yes=False):
+        info("Cancelled")
+        return 0
+    run_client("delete-profile", "--profile-name", p.name)
+    load_profiles()
+    success(f"Deleted {BOLD}{p.name}{RESET}")
+    return 0
+
+
+def cmd_config(args) -> int:
+    p = resolve_profile(args.profile, load_profiles())
+    if not p:
+        err(f"Unknown profile '{BOLD}{args.profile}{RESET}'")
+        return 1
+    sys.stdout.write(run_client("get-config", "--profile-name", p.name, parse=False))
+    return 0
+
+
+def cmd_prefs(args) -> int:
+    if args.key:
+        if args.value is None:
+            prefs = run_client("list-preferences") or {}
+            if args.key not in prefs:
+                err(f"Unknown preference '{args.key}'")
+                return 1
+            print(json.dumps(prefs[args.key]))
+            return 0
+        run_client("put-preference", "--key", args.key, "--value", args.value)
+        success(f"{args.key} = {args.value}")
+        return 0
+    prefs = run_client("list-preferences") or {}
+    width = max((len(k) for k in prefs), default=0)
+    for k, v in prefs.items():
+        print(f"  {CYAN}{k:<{width}}{RESET}  {json.dumps(v)}")
+    return 0
+
+
+def cmd_logs(args) -> int:
+    logs = sorted(glob.glob(str(CLIENT_LOG_DIR / "aws_vpn_client_cli_*.log")))
+    if not logs:
+        info(f"No log files found in {CLIENT_LOG_DIR}")
+        return 1
+    latest = logs[-1]
+    if args.profile:
+        p = resolve_profile(args.profile, load_profiles())
+        needle = p.name if p else args.profile
+        info(f"Following {DIM}{latest}{RESET} for '{needle}' {DIM}(Ctrl-C to stop){RESET}")
+        cmd = f"tail -n 200 -F {_shq(latest)} | grep --line-buffered -F -- {_shq(needle)}"
+        return _run_interruptible(["/bin/sh", "-c", cmd])
+    info(f"Following {DIM}{latest}{RESET} {DIM}(Ctrl-C to stop){RESET}")
+    return _run_interruptible(["tail", "-n", "50", "-F", latest])
+
+
+def _shq(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def _run_interruptible(cmd: list[str]) -> int:
+    try:
+        return subprocess.call(cmd)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_diag(args) -> int:
+    step("Sending diagnostic logs to AWS")
+    res = run_client("send-diagnostic-logs") or {}
+    ref = res.get("reference-id") if isinstance(res, dict) else None
+    success(f"Sent. Reference ID: {BOLD}{ref}{RESET}" if ref else "Sent.")
+    if ref:
+        info("Share this reference ID with AWS Support")
+    return 0
+
+
+# ------------------------------------------------------------------ main ---
+
+COMMANDS = {
+    "status": "Show connection status",
+    "all": "Connect to all profiles",
+    "connect": "Connect to a profile",
+    "disconnect": "Disconnect from a profile (or select)",
+    "list": "List available profiles",
+    "import": "Import an .ovpn file as a profile",
+    "delete": "Delete a profile",
+    "config": "Print a profile's OpenVPN config",
+    "prefs": "Show or set client preferences",
+    "logs": "Tail the AWS VPN Client CLI log",
+    "diag": "Send diagnostic logs to AWS Support",
+}
+ALIASES = {"ls": "list", "down": "disconnect", "up": "connect", "rm": "delete"}
+
+
+def usage() -> str:
+    lines = [
+        f"{BOLD}Usage:{RESET} vpn {DIM}[command]{RESET}",
+        "",
+        f"  {CYAN}vpn{RESET}                        Select a profile to connect/disconnect",
+        f"  {CYAN}vpn{RESET} {DIM}<profile>{RESET}              Connect to a profile (or disconnect if connected)",
+        "",
+        f"{BOLD}Commands:{RESET}",
+    ]
+    args_hint = {"connect": "<profile>", "disconnect": "[profile|all]", "import": "<file.ovpn>",
+                 "delete": "<profile>", "config": "<profile>", "prefs": "[key [value]]", "logs": "[profile]"}
+    for name, desc in COMMANDS.items():
+        hint = args_hint.get(name, "")
+        left = f"{name} {hint}".strip()
+        pad = " " * max(1, 27 - len(left))
+        lines.append(f"  {CYAN}{name}{RESET}{(' ' + DIM + hint + RESET) if hint else ''}{pad}{desc}")
+    lines += ["", f"Profiles may be given by slug (e.g. {CYAN}my-vpn-no-dns{RESET}) or by their exact name."]
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="vpn", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("-v", "--version", action="store_true")
+    sub = parser.add_subparsers(dest="command")
+
+    sp = sub.add_parser("list", aliases=["ls"], add_help=False)
+    sp.add_argument("--names", action="store_true", help=argparse.SUPPRESS)
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("status", add_help=False)
+    sp.add_argument("-d", "--details", action="store_true")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("all", add_help=False)
+    sp.set_defaults(func=cmd_all)
+
+    sp = sub.add_parser("connect", aliases=["up"], add_help=False)
+    sp.add_argument("profile")
+    sp.add_argument("--auth-user-pass", metavar="FILE")
+    sp.set_defaults(func=cmd_connect, toggle=False)
+
+    sp = sub.add_parser("disconnect", aliases=["down"], add_help=False)
+    sp.add_argument("profile", nargs="?")
+    sp.set_defaults(func=cmd_disconnect)
+
+    sp = sub.add_parser("import", add_help=False)
+    sp.add_argument("config")
+    sp.add_argument("--name")
+    sp.add_argument("--global", dest="global_", action="store_true")
+    sp.set_defaults(func=cmd_import)
+
+    sp = sub.add_parser("delete", aliases=["rm"], add_help=False)
+    sp.add_argument("profile")
+    sp.add_argument("-y", "--yes", action="store_true")
+    sp.set_defaults(func=cmd_delete)
+
+    sp = sub.add_parser("config", add_help=False)
+    sp.add_argument("profile")
+    sp.set_defaults(func=cmd_config)
+
+    sp = sub.add_parser("prefs", add_help=False)
+    sp.add_argument("key", nargs="?")
+    sp.add_argument("value", nargs="?")
+    sp.set_defaults(func=cmd_prefs)
+
+    sp = sub.add_parser("logs", add_help=False)
+    sp.add_argument("profile", nargs="?")
+    sp.set_defaults(func=cmd_logs)
+
+    sp = sub.add_parser("diag", add_help=False)
+    sp.set_defaults(func=cmd_diag)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # `vpn <profile>` toggles, like the original aws-vpn-cli.
+    known = set(COMMANDS) | set(ALIASES) | {"-h", "--help", "-v", "--version", "setup-sudo", "help"}
+    if argv and argv[0] not in known and not argv[0].startswith("-"):
+        argv = ["connect", *argv]
+        toggle = True
+    else:
+        toggle = False
+
+    if argv and argv[0] == "setup-sudo":
+        info("Not needed: AWS VPN Client 6.x runs tunnels through its own privileged daemon.")
+        return 0
+    if argv and argv[0] == "help":
+        print(usage())
+        return 0
+
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code:
+            print(usage(), file=sys.stderr)
+        return int(exc.code or 0)
+
+    if args.version:
+        try:
+            client = (run_client("--version", parse=False) or "").strip()
+        except VpnError:
+            client = "aws-vpn-client not found"
+        print(f"vpn {VERSION} ({client})")
+        return 0
+    if args.help:
+        print(usage())
+        return 0
+
+    try:
+        if not args.command:
+            return cmd_select(args)
+        if args.command in ("connect", "up"):
+            args.toggle = toggle
+        return args.func(args)
+    except VpnError as exc:
+        err(str(exc))
+        _hint_for(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

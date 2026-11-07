@@ -1,0 +1,50 @@
+#compdef vpn
+# zsh completion for vpn (aws-vpn-cli-wrapper)
+
+_vpn() {
+  local -a commands profiles
+  commands=(
+    'status:Show connection status'
+    'all:Connect to all profiles'
+    'connect:Connect to a profile'
+    'disconnect:Disconnect from a profile'
+    'down:Disconnect from a profile'
+    'list:List available profiles'
+    'ls:List available profiles'
+    'import:Import an .ovpn file as a profile'
+    'delete:Delete a profile'
+    'config:Print a profile'"'"'s OpenVPN config'
+    'prefs:Show or set client preferences'
+    'logs:Tail the AWS VPN Client CLI log'
+    'diag:Send diagnostic logs to AWS Support'
+  )
+
+  local cache="${XDG_CONFIG_HOME:-$HOME/.config}/aws-vpn-cli-wrapper/profiles.json"
+  if [[ -f "$cache" ]]; then
+    profiles=(${(f)"$(python3 -c '
+import json, sys
+for slug, p in json.load(open(sys.argv[1])).items():
+    region = f" ({p[\"region\"]})" if p.get("region") else ""
+    print(f"{slug}:{p[\"name\"]}{region}".replace(":", "\\:", slug.count(":")))
+' "$cache" 2>/dev/null)"})
+  fi
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'command' commands -- profiles
+  elif (( CURRENT == 3 )); then
+    case "${words[2]}" in
+      disconnect|down)
+        local -a extra=('all:Disconnect all active connections')
+        _describe -t profiles 'profile' extra -- profiles ;;
+      connect|up|delete|rm|config|logs)
+        _describe -t profiles 'profile' profiles ;;
+      prefs)
+        local -a keys=(enable-telemetry enable-user-profile-management max-connections)
+        _describe -t keys 'preference' keys ;;
+      import)
+        _files -g '*.ovpn' ;;
+    esac
+  fi
+}
+
+_vpn "$@"
