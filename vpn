@@ -25,6 +25,9 @@ from pathlib import Path
 
 VERSION = "0.1.0"
 
+# The name we were invoked as (e.g. a symlink called `aws-vpn`), used in help and hints.
+PROG = os.path.basename(sys.argv[0]) or "vpn"
+
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "aws-vpn-cli-wrapper"
 CACHE_FILE = CONFIG_DIR / "profiles.json"
 CLIENT_LOG_DIR = Path.home() / ".config" / "AWSVPNClient" / "logs"
@@ -342,7 +345,7 @@ def cmd_list(args) -> int:
             print(p.slug)
         return 0
     if not profiles:
-        warn(f"No profiles found. Add one with {CYAN}vpn import <file.ovpn>{RESET}")
+        warn(f"No profiles found. Add one with {CYAN}{PROG} import <file.ovpn>{RESET}")
         return 1
     active = active_connections()
     width = max(len(p.slug) for p in profiles)
@@ -418,14 +421,14 @@ def connect(p: Profile, auth_file: str | None = None) -> bool:
         if state in ("NotConnected", "Disconnected", "Failed", "Error") and time.monotonic() - start > 10:
             break
     err(f"Connection to {BOLD}{p.name}{RESET} did not complete (last state: {last or 'unknown'})")
-    info(f"Check {CYAN}vpn logs{RESET} for details")
+    info(f"Check {CYAN}{PROG} logs{RESET} for details")
     return False
 
 
 def _hint_for(message: str) -> None:
     m = message.lower()
     if "max" in m and "connection" in m:
-        info(f"Raise the limit with {CYAN}sudo vpn prefs max-connections <1-5>{RESET}")
+        info(f"Raise the limit with {CYAN}sudo {PROG} prefs max-connections <1-5>{RESET}")
     elif "permission" in m or "admin" in m:
         info("This action needs administrator privileges (try again with sudo)")
 
@@ -475,7 +478,7 @@ def cmd_connect(args) -> int:
         return _connect_or_toggle(p, args.auth_user_pass)
     if p.name in active_connections():
         warn(f"Already connected to {BOLD}{p.name}{RESET}")
-        info(f"Run {CYAN}vpn disconnect {p.slug}{RESET} to disconnect")
+        info(f"Run {CYAN}{PROG} disconnect {p.slug}{RESET} to disconnect")
         return 1
     return 0 if connect(p, args.auth_user_pass) else 1
 
@@ -484,7 +487,7 @@ def cmd_select(args) -> int:
     profiles = load_profiles()
     if not profiles:
         info("No profiles found.")
-        info(f"Add one with {CYAN}vpn import <file.ovpn>{RESET}")
+        info(f"Add one with {CYAN}{PROG} import <file.ovpn>{RESET}")
         return 0
     active = active_connections()
     width = max(len(p.slug) for p in profiles)
@@ -502,7 +505,7 @@ def cmd_select(args) -> int:
 def cmd_all(args) -> int:
     profiles = load_profiles()
     if not profiles:
-        warn(f"No profiles found. Add one with {CYAN}vpn import <file.ovpn>{RESET}")
+        warn(f"No profiles found. Add one with {CYAN}{PROG} import <file.ovpn>{RESET}")
         return 1
     try:
         limit = int((run_client("list-preferences") or {}).get("max-connections", 0))
@@ -680,10 +683,10 @@ ALIASES = {"ls": "list", "down": "disconnect", "up": "connect", "rm": "delete"}
 
 def usage() -> str:
     lines = [
-        f"{BOLD}Usage:{RESET} vpn {DIM}[command]{RESET}",
+        f"{BOLD}Usage:{RESET} {PROG} {DIM}[command]{RESET}",
         "",
-        f"  {CYAN}vpn{RESET}                        Select a profile to connect/disconnect",
-        f"  {CYAN}vpn{RESET} {DIM}<profile>{RESET}              Connect to a profile (or disconnect if connected)",
+        f"  {CYAN}{PROG:<26}{RESET} Select a profile to connect/disconnect",
+        f"  {CYAN}{PROG}{RESET} {DIM}<profile>{RESET}{' ' * max(1, 17 - len(PROG))}Connect to a profile (or disconnect if connected)",
         "",
         f"{BOLD}Commands:{RESET}",
     ]
@@ -699,7 +702,7 @@ def usage() -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vpn", add_help=False)
+    parser = argparse.ArgumentParser(prog=PROG, add_help=False)
     parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("-v", "--version", action="store_true")
     sub = parser.add_subparsers(dest="command")
@@ -784,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
             client = (run_client("--version", parse=False) or "").strip()
         except VpnError:
             client = "aws-vpn-client not found"
-        print(f"vpn {VERSION} ({client})")
+        print(f"{PROG} {VERSION} ({client})")
         return 0
     if args.help:
         print(usage())

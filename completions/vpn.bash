@@ -1,4 +1,8 @@
 # bash completion for vpn (aws-vpn-cli-wrapper)
+#
+# Registered for `vpn` and `aws-vpn`. If you symlinked the script under another
+# name, list it in VPN_COMPLETION_NAMES before sourcing this file:
+#   VPN_COMPLETION_NAMES="myvpn" source /path/to/completions/vpn.bash
 _vpn() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
@@ -21,4 +25,5 @@ _vpn() {
     import) mapfile -t COMPREPLY < <(compgen -f -X '!*.ovpn' -- "$cur"; compgen -d -- "$cur") ;;
   esac
 }
-complete -F _vpn vpn
+# shellcheck disable=SC2086
+complete -F _vpn vpn aws-vpn ${VPN_COMPLETION_NAMES:-}

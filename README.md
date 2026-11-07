@@ -21,13 +21,29 @@ in your browser via the client itself; the wrapper waits until the tunnel is up.
 ln -s "$(pwd)/vpn" ~/.local/bin/vpn
 ```
 
-Shell completion:
+Prefer another name (say you have several VPN clients)? Name the symlink
+whatever you like; help text and hints use the name you invoke it by:
+
+```bash
+ln -s "$(pwd)/vpn" ~/.local/bin/aws-vpn
+```
+
+Shell completion is registered for both `vpn` and `aws-vpn`:
 
 ```bash
 # bash, in ~/.bashrc
 source /path/to/aws-vpn-cli-wrapper/completions/vpn.bash
 # zsh, somewhere on your $fpath
 ln -s /path/to/aws-vpn-cli-wrapper/completions/_vpn ~/.zsh/completions/_vpn
+```
+
+For any other symlink name:
+
+```bash
+# bash: set before sourcing
+VPN_COMPLETION_NAMES="myvpn" source /path/to/aws-vpn-cli-wrapper/completions/vpn.bash
+# zsh: after compinit
+compdef _vpn myvpn
 ```
 
 ## Usage

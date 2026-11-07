@@ -1,5 +1,8 @@
-#compdef vpn
+#compdef vpn aws-vpn
 # zsh completion for vpn (aws-vpn-cli-wrapper)
+#
+# Registered for `vpn` and `aws-vpn`. For a symlink with another name, add
+# after compinit:  compdef _vpn myvpn
 
 _vpn() {
   local -a commands profiles
