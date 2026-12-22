@@ -10,12 +10,14 @@ _vpn() {
     'status:Show connection status'
     'all:Connect to all profiles'
     'connect:Connect to a profile'
+    'up:Connect to a profile'
     'disconnect:Disconnect from a profile'
     'down:Disconnect from a profile'
     'list:List available profiles'
     'ls:List available profiles'
     'import:Import an .ovpn file as a profile'
     'delete:Delete a profile'
+    'rm:Delete a profile'
     'config:Print a profile'"'"'s OpenVPN config'
     'prefs:Show or set client preferences'
     'logs:Tail the AWS VPN Client CLI log'
@@ -27,8 +29,11 @@ _vpn() {
     profiles=(${(f)"$(python3 -c '
 import json, sys
 for slug, p in json.load(open(sys.argv[1])).items():
-    region = f" ({p[\"region\"]})" if p.get("region") else ""
-    print(f"{slug}:{p[\"name\"]}{region}".replace(":", "\\:", slug.count(":")))
+    name = p["name"]
+    region = p.get("region")
+    if region:
+        name += f" ({region})"
+    print(slug.replace(":", "\\:") + ":" + name)
 ' "$cache" 2>/dev/null)"})
   fi
 
